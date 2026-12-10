@@ -28,8 +28,8 @@ services:
       HBASE_HOST: hbase
       HBASE_PORT: "9090"
     volumes:
-      - .:/work
-      - ./data:/data
+      - .:/work:z
+      - ./data:/data:z
     depends_on:
       hbase:
         condition: service_healthy

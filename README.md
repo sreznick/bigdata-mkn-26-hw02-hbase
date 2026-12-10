@@ -2,7 +2,7 @@
 
 Условие: [homework-hbase.md](homework-hbase.md).
 
-В комплекте два образа: сервер HBase 2.6.3 с Thrift v1 и клиент Python 3.12 с HappyBase, pytest и генератором данных. Таблицы, загрузчик и запросы студенты реализуют самостоятельно.
+В комплекте сервер HBase 2.6.3 с Thrift v1 и клиент Python 3.12 с HappyBase, pytest и генератором данных. Класс `Storage` и CLI находятся в `solution.py`.
 
 ## Запуск
 
@@ -37,33 +37,6 @@ docker compose run --rm client python solution.py --help
 docker compose run --rm client pytest -q
 ```
 
-В `solution.py` подготовлены класс `Storage` и CLI. Создание хранилища, загрузка и три запроса оставлены
-заглушками с `NotImplementedError`: их нужно реализовать. Устройство хранения выбираете самостоятельно.
-Методы запросов должны возвращать списки словарей со всеми полями событий.
-
-После реализации:
-
-```bash
-docker compose run --rm client python solution.py schema
-docker compose run --rm client python solution.py load /data/events.jsonl
-docker compose run --rm client python solution.py query latest --vehicle test-001 --limit 20
-```
-
-Для `query trip` укажите `--vehicle`, `--from` и `--to`; для `query alarms` — `--from` и `--to`.
-Границы времени задаются целыми Unix-миллисекундами, верхняя граница не включается.
-Для поведения из задания 2 добавьте `--distributed` перед подкомандой, например:
-
-```bash
-docker compose run --rm client python solution.py --distributed schema
-docker compose run --rm client python solution.py --distributed load /data/events.jsonl
-docker compose run --rm client python solution.py --distributed query latest --vehicle test-001
-```
-
-Флаг передаётся в `Storage` как `self.distributed`; способ выполнения требований в этом режиме реализуйте самостоятельно.
-Команды `schema`, `load` и `query` до реализации соответствующих методов завершаются с `NotImplementedError`.
-Команда `pytest -q` запускает проверки из репозитория, включая готовую проверку генератора данных.
-Проверки своего решения добавьте самостоятельно.
-
 В клиентском образе доступна функция подключения:
 
 ```python
@@ -85,6 +58,41 @@ docker compose exec hbase hbase shell
 ```
 
 Справка HappyBase: <https://happybase.readthedocs.io/en/latest/api.html>. HBase Shell содержит встроенную команду `help`.
+
+## Задание 1. История автомобиля
+
+В таблице `events` на каждое событие приходится одна строка. Ключ состоит из длины
+UTF-8 идентификатора машины (4 байта), самого идентификатора, обратного времени
+`2⁶³ − 1 − event_time` (8 байт) и UTF-8 идентификатора события. Числа записаны
+старшим байтом вперёд. Длина однозначно задаёт границу идентификатора машины.
+Все события машины идут от новых к старым, а внутри миллисекунды — по возрастанию `event_id`.
+
+`get_latest` читает начало диапазона машины с заданным лимитом. Для `get_trip`
+обе границы сканирования включают машину и обратное время. Клиент сортирует
+выбранный интервал по возрастанию `(event_time, event_id)`.
+Границы `--from` и `--to` задаются в Unix-миллисекундах. Первая включена, вторая исключена.
+
+Все запросы возвращают событие целиком. Оно хранится как JSON в ячейке `d:event`.
+У семейства `d` одна версия и TTL 2 592 000 секунд. При записи метка ячейки равна
+`event_time` в миллисекундах. При повторной доставке ключ и версия совпадают,
+а запоздавшие события занимают своё место в истории.
+
+Для ручной проверки выполните команды в одном терминале. Генератор создаст файл,
+в котором у `test-001` есть ровно два события в первую миллисекунду.
+
+```bash
+BASE=$(( ($(date +%s) - 172800) * 1000 ))
+docker compose run --rm client python -m generate_data /data/events.jsonl --base-time "$BASE"
+docker compose run --rm client python solution.py schema
+docker compose run --rm client python solution.py load /data/events.jsonl
+docker compose run --rm client python solution.py query trip --vehicle test-001 --from "$BASE" --to "$((BASE + 1))"
+docker compose run --rm client python solution.py query latest --vehicle test-001 --limit 2
+docker compose run --rm client pytest -q tests/test_task1.py
+```
+
+Для этого набора `trip` возвращает `event-00000000`, `event-00000001`, а `latest`
+на свежей таблице — `event-00019998`, `event-00019999`. Повторите `load` с тем же файлом
+и сравните результаты. Интеграционные тесты создают и удаляют собственные временные таблицы.
 
 ## Данные
 

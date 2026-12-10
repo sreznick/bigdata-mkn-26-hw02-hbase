@@ -1,29 +1,75 @@
-"""Заготовка решения домашней работы по HBase."""
+"""Хранение и поиск телеметрии курьерского автопарка в HBase."""
 import argparse
 import json
 from pathlib import Path
+
+
+TTL_SECONDS = 30 * 24 * 60 * 60
+MAX_TIME = 2**63 - 1
+EVENT_COLUMN = b"d:event"
+
+
+def vehicle_prefix(vehicle_id):
+    encoded = vehicle_id.encode("utf-8")
+    return len(encoded).to_bytes(4, "big") + encoded
+
+
+def reverse_time(timestamp):
+    return (MAX_TIME - timestamp).to_bytes(8, "big")
+
+
+def scan_events(table, **bounds):
+    return [json.loads(cells[EVENT_COLUMN]) for _, cells in table.scan(**bounds)]
 
 
 class Storage:
     def __init__(self, connection, distributed=False):
         self.connection = connection
         self.distributed = distributed
+        self.history = connection.table(b"events")
 
     def create_schema(self):
-        """Подготовить хранилище; distributed=True включает требования задания 2."""
-        raise NotImplementedError("Реализуйте создание хранилища")
+        if b"events" not in self.connection.tables():
+            self.connection.create_table(
+                b"events", {"d": {"time_to_live": TTL_SECONDS, "max_versions": 1}}
+            )
 
     def load(self, events):
-        """Загрузить последовательность словарей событий."""
-        raise NotImplementedError("Реализуйте загрузку событий")
+        for event in events:
+            timestamp = event["event_time"]
+            if timestamp < 0:  # До эпохи Unix срок хранения уже истёк.
+                continue
+            key = (
+                vehicle_prefix(event["vehicle_id"])
+                + reverse_time(timestamp)
+                + event["event_id"].encode("utf-8")
+            )
+            value = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self.history.put(key, {EVENT_COLUMN: value}, timestamp=timestamp)
 
     def get_trip(self, vehicle_id, time_from, time_to):
         """Вернуть события автомобиля за [time_from, time_to) по (event_time, event_id)."""
-        raise NotImplementedError("Реализуйте получение истории автомобиля")
+        start = max(0, time_from)
+        stop = min(time_to, MAX_TIME + 1)
+        if start >= stop:
+            return []
+
+        prefix = vehicle_prefix(vehicle_id)
+        # [start, stop) в прямом времени — [rev(stop - 1), rev(start - 1)) в ключе.
+        events = scan_events(
+            self.history,
+            row_start=prefix + reverse_time(stop - 1),
+            row_stop=prefix + reverse_time(start - 1),
+        )
+        return sorted(events, key=lambda event: (event["event_time"], event["event_id"]))
 
     def get_latest(self, vehicle_id, limit=20):
         """Вернуть последние события: event_time убывает, event_id возрастает при равенстве."""
-        raise NotImplementedError("Реализуйте получение последних событий")
+        if limit <= 0:
+            return []
+        return scan_events(
+            self.history, row_prefix=vehicle_prefix(vehicle_id), limit=limit, batch_size=min(limit, 1000)
+        )
 
     def get_alarms(self, time_from, time_to):
         """Вернуть все поля аварий за [time_from, time_to) по (event_time, event_id)."""

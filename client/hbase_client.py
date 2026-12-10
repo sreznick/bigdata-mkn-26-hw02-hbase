@@ -5,7 +5,7 @@ import time
 import happybase
 
 
-def connect(wait_seconds=120):
+def connect(wait_seconds=120, table_prefix=None):
     deadline = time.monotonic() + wait_seconds
     while True:
         connection = happybase.Connection(
@@ -15,6 +15,7 @@ def connect(wait_seconds=120):
             autoconnect=False,
             transport="buffered",
             protocol="binary",
+            table_prefix=table_prefix,
         )
         try:
             connection.open()
