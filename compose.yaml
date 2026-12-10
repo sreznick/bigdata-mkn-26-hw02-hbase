@@ -23,6 +23,8 @@ services:
     build:
       context: .
       dockerfile: docker/client/Dockerfile
+      additional_contexts:
+        hbase_tools: service:hbase
     init: true
     environment:
       HBASE_HOST: hbase

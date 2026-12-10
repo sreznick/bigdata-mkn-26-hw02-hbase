@@ -1,12 +1,17 @@
 """Хранение и поиск телеметрии курьерского автопарка в HBase."""
 import argparse
+import heapq
 import json
+import os
+import subprocess
 from pathlib import Path
+from zlib import crc32
 
 
 TTL_SECONDS = 30 * 24 * 60 * 60
 MAX_TIME = 2**63 - 1
 EVENT_COLUMN = b"d:event"
+BUCKETS = tuple(bytes([i]) for i in range(4))
 
 
 def vehicle_prefix(vehicle_id):
@@ -22,28 +27,53 @@ def scan_events(table, **bounds):
     return [json.loads(cells[EVENT_COLUMN]) for _, cells in table.scan(**bounds)]
 
 
+def create_distributed_history(table):
+    script = Path(__file__).parent / "client" / "create_history.hbase"
+    host = os.environ.get("HBASE_HOST", "hbase")
+    subprocess.run(
+        [
+            "hbase", "shell", "-n",
+            "-Dhbase.client.registry.impl=org.apache.hadoop.hbase.client.RpcConnectionRegistry",
+            f"-Dhbase.client.bootstrap.servers={host}:16000",
+            str(script),
+        ],
+        env={**os.environ, "HISTORY_TABLE": table.name.decode(), "HISTORY_TTL": str(TTL_SECONDS)},
+        stdin=subprocess.DEVNULL,
+        check=True,
+    )
+
+
 class Storage:
     def __init__(self, connection, distributed=False):
         self.connection = connection
         self.distributed = distributed
-        self.history = connection.table(b"events")
+        self.history_name = b"events_distributed" if distributed else b"events"
+        self.history = connection.table(self.history_name)
 
     def create_schema(self):
-        if b"events" not in self.connection.tables():
+        if self.history_name in self.connection.tables():
+            return
+        if self.distributed:
+            create_distributed_history(self.history)
+        else:
             self.connection.create_table(
-                b"events", {"d": {"time_to_live": TTL_SECONDS, "max_versions": 1}}
+                self.history_name, {"d": {"time_to_live": TTL_SECONDS, "max_versions": 1}}
             )
+
+    def _vehicle_prefixes(self, vehicle_id):
+        prefix = vehicle_prefix(vehicle_id)
+        if self.distributed:
+            return [bucket + prefix for bucket in BUCKETS]
+        return [prefix]
 
     def load(self, events):
         for event in events:
             timestamp = event["event_time"]
             if timestamp < 0:  # До эпохи Unix срок хранения уже истёк.
                 continue
-            key = (
-                vehicle_prefix(event["vehicle_id"])
-                + reverse_time(timestamp)
-                + event["event_id"].encode("utf-8")
-            )
+            event_id = event["event_id"].encode("utf-8")
+            bucket = BUCKETS[crc32(event_id) % len(BUCKETS)] if self.distributed else b""
+            key = bucket + vehicle_prefix(event["vehicle_id"]) + reverse_time(timestamp) + event_id
             value = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             self.history.put(key, {EVENT_COLUMN: value}, timestamp=timestamp)
 
@@ -54,22 +84,28 @@ class Storage:
         if start >= stop:
             return []
 
-        prefix = vehicle_prefix(vehicle_id)
         # [start, stop) в прямом времени — [rev(stop - 1), rev(start - 1)) в ключе.
-        events = scan_events(
-            self.history,
-            row_start=prefix + reverse_time(stop - 1),
-            row_stop=prefix + reverse_time(start - 1),
-        )
-        return sorted(events, key=lambda event: (event["event_time"], event["event_id"]))
+        events = []
+        for prefix in self._vehicle_prefixes(vehicle_id):
+            rows = scan_events(
+                self.history,
+                row_start=prefix + reverse_time(stop - 1),
+                row_stop=prefix + reverse_time(start - 1),
+            )
+            events.extend(rows)
+        events.sort(key=lambda event: (event["event_time"], event["event_id"]))
+        return events
 
     def get_latest(self, vehicle_id, limit=20):
         """Вернуть последние события: event_time убывает, event_id возрастает при равенстве."""
         if limit <= 0:
             return []
-        return scan_events(
-            self.history, row_prefix=vehicle_prefix(vehicle_id), limit=limit, batch_size=min(limit, 1000)
-        )
+        groups = [
+            scan_events(self.history, row_prefix=prefix, limit=limit, batch_size=min(limit, 1000))
+            for prefix in self._vehicle_prefixes(vehicle_id)
+        ]
+        ordered = heapq.merge(*groups, key=lambda event: (-event["event_time"], event["event_id"]))
+        return list(ordered)[:limit]
 
     def get_alarms(self, time_from, time_to):
         """Вернуть все поля аварий за [time_from, time_to) по (event_time, event_id)."""

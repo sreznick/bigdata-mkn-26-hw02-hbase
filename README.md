@@ -6,7 +6,7 @@
 
 ## Запуск
 
-Нужны Docker Engine с Docker Compose v2 либо Docker Desktop. Для Docker выделите не менее 4 ГБ памяти и 2 CPU. Первая сборка скачивает дистрибутив HBase из архива Apache и зависимости Python. Поддерживаются amd64 и arm64 без принудительной эмуляции.
+Нужны Docker Engine с Docker Compose 2.17+ либо Docker Desktop с этой версией Compose. Для Docker выделите не менее 4 ГБ памяти и 2 CPU. Первая сборка скачивает дистрибутив HBase из архива Apache и зависимости Python. Поддерживаются amd64 и arm64 без принудительной эмуляции.
 
 Из этой директории:
 
@@ -93,6 +93,36 @@ docker compose run --rm client pytest -q tests/test_task1.py
 Для этого набора `trip` возвращает `event-00000000`, `event-00000001`, а `latest`
 на свежей таблице — `event-00019998`, `event-00019999`. Повторите `load` с тем же файлом
 и сравните результаты. Интеграционные тесты создают и удаляют собственные временные таблицы.
+
+## Задание 2. Четыре региона
+
+Флаг `--distributed` выбирает отдельную таблицу `events_distributed`. Первым байтом
+ключа становится номер `crc32(event_id в UTF-8) % 4`. Для разных событий одной
+машины получаются разные префиксы, а для повтора — тот же. Команда `schema`
+создаёт таблицу с тремя границами регионов `01`, `02`, `03` (в hex).
+Для этого клиент использует HBase Shell из серверного образа. Чтение и запись
+в обоих режимах выполняются через HappyBase.
+
+`trip` читает четыре диапазона по машине и времени и сортирует найденные события.
+`latest` берёт до `limit` первых строк из каждого диапазона и сливает четыре
+отсортированных списка. Для `limit=20` достаточно прочитать до 80 строк при любой
+длине истории. Четыре сканирования возвращают длинные результаты порциями.
+
+Используйте файл и переменную `BASE` из задания 1. Результаты обоих запросов должны совпасть в двух режимах.
+
+```bash
+docker compose build client
+docker compose run --rm client python solution.py --distributed schema
+docker compose run --rm client python solution.py --distributed load /data/events.jsonl
+docker compose run --rm client python solution.py --distributed query latest --vehicle test-001 --limit 2
+docker compose run --rm client python solution.py --distributed query trip --vehicle test-001 --from "$BASE" --to "$((BASE + 1))"
+printf "list_regions 'events_distributed'\n" | docker compose exec -T hbase hbase shell -n
+docker compose run --rm client pytest -q tests/test_task1.py tests/test_task2.py
+```
+
+`list_regions` показывает четыре региона после создания таблицы. Тест загружает
+400 событий одной машины, считает записи в каждом физическом регионе и проверяет
+количество сканирований и прочитанных строк для обоих запросов.
 
 ## Данные
 
