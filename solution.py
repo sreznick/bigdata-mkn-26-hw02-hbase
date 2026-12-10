@@ -49,15 +49,20 @@ class Storage:
         self.distributed = distributed
         self.history_name = b"events_distributed" if distributed else b"events"
         self.history = connection.table(self.history_name)
+        self.alarms = connection.table(b"alarms")
 
     def create_schema(self):
-        if self.history_name in self.connection.tables():
-            return
-        if self.distributed:
-            create_distributed_history(self.history)
-        else:
+        tables = self.connection.tables()
+        if self.history_name not in tables:
+            if self.distributed:
+                create_distributed_history(self.history)
+            else:
+                self.connection.create_table(
+                    self.history_name, {"d": {"time_to_live": TTL_SECONDS, "max_versions": 1}}
+                )
+        if b"alarms" not in tables:
             self.connection.create_table(
-                self.history_name, {"d": {"time_to_live": TTL_SECONDS, "max_versions": 1}}
+                b"alarms", {"d": {"time_to_live": TTL_SECONDS, "max_versions": 1}}
             )
 
     def _vehicle_prefixes(self, vehicle_id):
@@ -76,6 +81,9 @@ class Storage:
             key = bucket + vehicle_prefix(event["vehicle_id"]) + reverse_time(timestamp) + event_id
             value = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             self.history.put(key, {EVENT_COLUMN: value}, timestamp=timestamp)
+            if event["alarm"]:
+                alarm_key = timestamp.to_bytes(8, "big") + event_id
+                self.alarms.put(alarm_key, {EVENT_COLUMN: value}, timestamp=timestamp)
 
     def get_trip(self, vehicle_id, time_from, time_to):
         """Вернуть события автомобиля за [time_from, time_to) по (event_time, event_id)."""
@@ -109,7 +117,16 @@ class Storage:
 
     def get_alarms(self, time_from, time_to):
         """Вернуть все поля аварий за [time_from, time_to) по (event_time, event_id)."""
-        raise NotImplementedError("Реализуйте поиск аварий")
+        start = max(0, time_from)
+        stop = min(time_to, MAX_TIME + 1)
+        if start >= stop:
+            return []
+        # Прямое время в ключе: порядок сканирования совпадает с порядком результата.
+        return scan_events(
+            self.alarms,
+            row_start=start.to_bytes(8, "big"),
+            row_stop=stop.to_bytes(8, "big"),
+        )
 
 
 def read_events(path):
