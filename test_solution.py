@@ -1,5 +1,5 @@
 import time
-from solution import Storage, store_event_as_entry, restore_event_from_entry, create_alarm_rowkey
+from solution import Storage, store_event_as_entry, restore_event_from_entry
 
 def test_conversion():
     event = {"event_id": "01",
@@ -335,5 +335,76 @@ def test_get_alarms_many():
     wrap_in_try_block(body, distributed=False)
 
 
-# TODO: make stress tests
-# TODO: finalize README
+def stress_get_trip(distributed):
+    def body(storage, timestamp):
+        storage.create_schema()
+
+        from client.generate_data import generate
+        events = generate(timestamp, seed=42)
+
+        storage.load(events)
+
+        result = list(storage.get_trip(vehicle_id="car-001", time_from=timestamp, time_to=timestamp+3))
+        assert len(result) == 1
+
+        result = list(storage.get_trip(vehicle_id="test-001", time_from=timestamp, time_to=timestamp+3))
+        assert len(result) == 2
+
+    wrap_in_try_block(body, distributed)
+
+
+def test_stress_get_trip():
+    stress_get_trip(distributed=False)
+
+
+def test_stress_get_trip_distributed():
+    stress_get_trip(distributed=True)
+
+
+def stress_get_latest(distributed):
+    def body(storage, timestamp):
+        storage.create_schema()
+
+        from client.generate_data import generate
+        events = generate(timestamp, seed=42)
+
+        storage.load(events)
+
+        result = list(storage.get_latest(vehicle_id="car-001", limit=20))
+        assert len(result) == 20
+        assert result[-1]["event_id"] == "event-00020021"
+
+        result = list(storage.get_trip(vehicle_id="test-001", limit=20))
+        assert len(result) == 20
+        assert result[-1]["event_id"] == "event-00019981"
+
+    wrap_in_try_block(body, distributed)
+
+
+def test_stress_get_latest():
+    stress_get_trip(distributed=False)
+
+
+def test_stress_get_latest_distributed():
+    stress_get_trip(distributed=True)
+
+
+def test_stress_get_alarms():
+    def body(storage, timestamp):
+        storage.create_schema()
+
+        from client.generate_data import generate
+        events = generate(timestamp, seed=42)
+
+        storage.load(events)
+
+        result = list(storage.get_latest(vehicle_id="car-001", limit=20))
+        assert len(result) == 20
+        assert result[-1]["event_id"] == "event-00020021"
+
+        result = list(storage.get_trip(vehicle_id="test-001", limit=20))
+        assert len(result) == 20
+        assert result[-1]["event_id"] == "event-00019981"
+
+    wrap_in_try_block(body, distributed=False)
+
