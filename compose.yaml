@@ -23,13 +23,15 @@ services:
     build:
       context: .
       dockerfile: docker/client/Dockerfile
+      additional_contexts:
+        hbase_tools: service:hbase
     init: true
     environment:
       HBASE_HOST: hbase
       HBASE_PORT: "9090"
     volumes:
-      - .:/work
-      - ./data:/data
+      - .:/work:z
+      - ./data:/data:z
     depends_on:
       hbase:
         condition: service_healthy

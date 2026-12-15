@@ -2,11 +2,11 @@
 
 Условие: [homework-hbase.md](homework-hbase.md).
 
-В комплекте два образа: сервер HBase 2.6.3 с Thrift v1 и клиент Python 3.12 с HappyBase, pytest и генератором данных. Таблицы, загрузчик и запросы студенты реализуют самостоятельно.
+В комплекте сервер HBase 2.6.3 с Thrift v1 и клиент Python 3.12 с HappyBase, pytest и генератором данных. Класс `Storage` и CLI находятся в `solution.py`.
 
 ## Запуск
 
-Нужны Docker Engine с Docker Compose v2 либо Docker Desktop. Для Docker выделите не менее 4 ГБ памяти и 2 CPU. Первая сборка скачивает дистрибутив HBase из архива Apache и зависимости Python. Поддерживаются amd64 и arm64 без принудительной эмуляции.
+Нужны Docker Engine с Docker Compose 2.17+ либо Docker Desktop с этой версией Compose. Для Docker выделите не менее 4 ГБ памяти и 2 CPU. Первая сборка скачивает дистрибутив HBase из архива Apache и зависимости Python. Поддерживаются amd64 и arm64 без принудительной эмуляции.
 
 Из этой директории:
 
@@ -37,33 +37,6 @@ docker compose run --rm client python solution.py --help
 docker compose run --rm client pytest -q
 ```
 
-В `solution.py` подготовлены класс `Storage` и CLI. Создание хранилища, загрузка и три запроса оставлены
-заглушками с `NotImplementedError`: их нужно реализовать. Устройство хранения выбираете самостоятельно.
-Методы запросов должны возвращать списки словарей со всеми полями событий.
-
-После реализации:
-
-```bash
-docker compose run --rm client python solution.py schema
-docker compose run --rm client python solution.py load /data/events.jsonl
-docker compose run --rm client python solution.py query latest --vehicle test-001 --limit 20
-```
-
-Для `query trip` укажите `--vehicle`, `--from` и `--to`; для `query alarms` — `--from` и `--to`.
-Границы времени задаются целыми Unix-миллисекундами, верхняя граница не включается.
-Для поведения из задания 2 добавьте `--distributed` перед подкомандой, например:
-
-```bash
-docker compose run --rm client python solution.py --distributed schema
-docker compose run --rm client python solution.py --distributed load /data/events.jsonl
-docker compose run --rm client python solution.py --distributed query latest --vehicle test-001
-```
-
-Флаг передаётся в `Storage` как `self.distributed`; способ выполнения требований в этом режиме реализуйте самостоятельно.
-Команды `schema`, `load` и `query` до реализации соответствующих методов завершаются с `NotImplementedError`.
-Команда `pytest -q` запускает проверки из репозитория, включая готовую проверку генератора данных.
-Проверки своего решения добавьте самостоятельно.
-
 В клиентском образе доступна функция подключения:
 
 ```python
@@ -85,6 +58,99 @@ docker compose exec hbase hbase shell
 ```
 
 Справка HappyBase: <https://happybase.readthedocs.io/en/latest/api.html>. HBase Shell содержит встроенную команду `help`.
+
+## Задание 1. История автомобиля
+
+В таблице `events` на каждое событие приходится одна строка. Ключ состоит из длины
+UTF-8 идентификатора машины (4 байта), самого идентификатора, обратного времени
+`2⁶³ − 1 − event_time` (8 байт) и UTF-8 идентификатора события. Числа записаны
+старшим байтом вперёд. Длина однозначно задаёт границу идентификатора машины.
+Все события машины идут от новых к старым, а внутри миллисекунды — по возрастанию `event_id`.
+
+`get_latest` читает начало диапазона машины с заданным лимитом. Для `get_trip`
+обе границы сканирования включают машину и обратное время. Клиент сортирует
+выбранный интервал по возрастанию `(event_time, event_id)`.
+Границы `--from` и `--to` задаются в Unix-миллисекундах. Первая включена, вторая исключена.
+
+Все запросы возвращают событие целиком. Оно хранится как JSON в ячейке `d:event`.
+У семейства `d` одна версия и TTL 2 592 000 секунд. При записи метка ячейки равна
+`event_time` в миллисекундах. При повторной доставке ключ и версия совпадают,
+а запоздавшие события занимают своё место в истории.
+
+Для ручной проверки выполните команды в одном терминале. Генератор создаст файл,
+в котором у `test-001` есть ровно два события в первую миллисекунду.
+
+```bash
+BASE=$(( ($(date +%s) - 172800) * 1000 ))
+docker compose run --rm client python -m generate_data /data/events.jsonl --base-time "$BASE"
+docker compose run --rm client python solution.py schema
+docker compose run --rm client python solution.py load /data/events.jsonl
+docker compose run --rm client python solution.py query trip --vehicle test-001 --from "$BASE" --to "$((BASE + 1))"
+docker compose run --rm client python solution.py query latest --vehicle test-001 --limit 2
+docker compose run --rm client pytest -q tests/test_task1.py
+```
+
+Для этого набора `trip` возвращает `event-00000000`, `event-00000001`, а `latest`
+на свежей таблице — `event-00019998`, `event-00019999`. Повторите `load` с тем же файлом
+и сравните результаты. Интеграционные тесты создают и удаляют собственные временные таблицы.
+
+## Задание 2. Четыре региона
+
+Флаг `--distributed` выбирает отдельную таблицу `events_distributed`. Первым байтом
+ключа становится номер `crc32(event_id в UTF-8) % 4`. Для разных событий одной
+машины получаются разные префиксы, а для повтора — тот же. Команда `schema`
+создаёт таблицу с тремя границами регионов `01`, `02`, `03` (в hex).
+Для этого клиент использует HBase Shell из серверного образа. Чтение и запись
+в обоих режимах выполняются через HappyBase.
+
+`trip` читает четыре диапазона по машине и времени и сортирует найденные события.
+`latest` берёт до `limit` первых строк из каждого диапазона и сливает четыре
+отсортированных списка. Для `limit=20` достаточно прочитать до 80 строк при любой
+длине истории. Четыре сканирования возвращают длинные результаты порциями.
+
+Используйте файл и переменную `BASE` из задания 1. Результаты обоих запросов должны совпасть в двух режимах.
+
+```bash
+docker compose build client
+docker compose run --rm client python solution.py --distributed schema
+docker compose run --rm client python solution.py --distributed load /data/events.jsonl
+docker compose run --rm client python solution.py --distributed query latest --vehicle test-001 --limit 2
+docker compose run --rm client python solution.py --distributed query trip --vehicle test-001 --from "$BASE" --to "$((BASE + 1))"
+printf "list_regions 'events_distributed'\n" | docker compose exec -T hbase hbase shell -n
+docker compose run --rm client pytest -q tests/test_task1.py tests/test_task2.py
+```
+
+`list_regions` показывает четыре региона после создания таблицы. Тест загружает
+400 событий одной машины, считает записи в каждом физическом регионе и проверяет
+количество сканирований и прочитанных строк для обоих запросов.
+
+## Задание 3. Поиск аварий
+
+Команда `schema` в обоих режимах создаёт также таблицу `alarms`. При загрузке
+событие с `alarm=true` дополнительно записывается в неё: ключ — прямое время
+`event_time` (8 байт, старшим байтом вперёд) и UTF-8 идентификатора события.
+Аварийные события составляют около 0,1% потока, поэтому одного региона достаточно.
+Значение ячейки `d:event` — та же JSON-запись целиком, метка ячейки равна
+`event_time`, TTL 30 дней действует и на индекс. Повторная доставка перезаписывает
+ту же строку с той же версией.
+
+`get_alarms` выполняет один range scan по времени. Прямое время в ключе даёт
+порядок `(event_time, event_id)` по возрастанию без сортировки, а объём чтения
+зависит только от числа аварий в интервале: обычные события и аварии вне
+интервала в таблице отсутствуют или не попадают в диапазон.
+
+Используйте файл и переменную `BASE` из задания 1.
+
+```bash
+docker compose run --rm client python solution.py schema
+docker compose run --rm client python solution.py load /data/events.jsonl
+docker compose run --rm client python solution.py query alarms --from "$BASE" --to "$((BASE + 3600000))"
+docker compose run --rm client pytest -q tests/test_task3.py
+```
+
+Результат `alarms` не зависит от режима `--distributed`: индекс аварий общий.
+Тест проверяет порядок и полноту записей, границы интервала, повторную загрузку,
+TTL от времени события и то, что чтение ограничено авариями в интервале.
 
 ## Данные
 

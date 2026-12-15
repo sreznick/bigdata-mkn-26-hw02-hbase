@@ -1,0 +1,4 @@
+# Thrift v1 не передаёт границы регионов при создании таблицы.
+family = {NAME => 'd', TTL => Integer(ENV.fetch('HISTORY_TTL')), VERSIONS => 1}
+splits = ["\x01", "\x02", "\x03"]
+create ENV.fetch('HISTORY_TABLE'), family, {SPLITS => splits}
